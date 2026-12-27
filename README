@@ -1,15 +1,17 @@
 # ProtonVPN Tray (Fedora KDE)
 
-A lightweight PyQt6 system-tray wrapper around the official `protonvpn` CLI and `nmcli`. Built as a stable, scriptable replacement for the official `proton-vpn-gtk-app` on Fedora KDE Plasma.
+A lightweight PyQt6 system-tray wrapper and location browser around the official `protonvpn` CLI and `nmcli`. Built as a stable, scriptable replacement for the official `proton-vpn-gtk-app` on Fedora KDE Plasma.
 
 ## Why This Exists
 The official Proton VPN GTK app can be unstable on Fedora KDE (crashes, keyring/KWallet conflicts, stale cache/FREE-tier fallbacks). This tool bypasses the GTK frontend entirely, driving the official `protonvpn` CLI via `QProcess` and polling `nmcli` for the live WireGuard tunnel status.
 
 ## Repository Layout
-- `proton_tray.py` — The PyQt6 system-tray application (stays in this repo so you can edit it directly).
+- `src/proton_tray.py` — PyQt6 system-tray application, `nmcli` status poller, and two-tab country/city Location Browser dialog.
+- `data/connections.json` — JSON-backed connection presets (auto-seeded from `DEFAULT_CONNECTIONS` if missing, empty, or invalid).
+- `assets/proton-tray.png` — Application icon used for KDE `.desktop` entries and the Location Browser window.
 - `environment.yml` — Conda environment definition (`python=3.12`, `pip`, and `requirements.txt`).
 - `requirements.txt` — Pip dependencies (`PyQt6`).
-- `install.sh` — Deployment script that creates the launcher, KDE menu entry, autostart entry, and Desktop shortcuts pointing back to this repo.
+- `install.sh` — Deployment script that creates the launcher, config symlink, KDE menu entry, autostart entry, and Desktop shortcut pointing back to this repo.
 
 ---
 
@@ -25,66 +27,3 @@ From this repository directory:
 ```bash
 conda env create -f environment.yml
 conda run -n proton-tray python -c "import PyQt6; print(PyQt6.__file__)"
-```
-
-### 3. Run the Installer
-Make `install.sh` executable and run it with a clean kebab-case slug:
-```bash
-chmod +x install.sh
-./install.sh proton-tray ./proton_tray.py "ProtonVPN Tray" proton-tray
-```
-
-#### What `install.sh` Creates
-The real `proton_tray.py` file stays in this repository for easy editing. The installer wires everything else to it:
-- **Launcher (`PATH`):** `~/.local/bin/proton-tray` (wrapper calling the `proton-tray` Conda Python binary against the repo script)
-- **App Menu Entry:** `~/.local/share/applications/proton-tray.desktop`
-- **Autostart Entry:** `~/.config/autostart/proton-tray.desktop` (with `X-KDE-autostart-phase=2`)
-- **Desktop Shortcuts:**
-  - `~/Desktop/proton-tray.desktop` (runnable shortcut)
-  - `~/Desktop/edit-proton_tray.py` (symlink to edit the script directly)
-- **Repo Symlink:** `./proton-tray` → `./proton_tray.py`
-
-*(Because the launcher points directly at the repo script, any edits you make to `proton_tray.py` take effect the next time you restart the tray app—no need to re-run `install.sh`.)*
-
----
-
-## Usage & Verification
-- **Launch from terminal:** `proton-tray`
-- **Check active tunnel:**
-  ```bash
-  nmcli connection show --active | grep -i proton
-  ```
-- **Validate `.desktop` files (optional):**
-  ```bash
-  desktop-file-validate ~/.local/share/applications/proton-tray.desktop
-  desktop-file-validate ~/.config/autostart/proton-tray.desktop
-  ```
-- **Verify paid servers only:** Confirm active connections show standard paid nodes (e.g., `ProtonVPN AU#266`, `ProtonVPN US-NY#826`) rather than `-FREE` entries.
-
-## Adding More Apps Later
-Reuse `install.sh` for any additional tray or CLI scripts in the same environment:
-```bash
-./install.sh <app-slug> ./<script>.py "<Display Name>" proton-tray
-```
-
-## Removing the Official GTK App (Optional)
-Once `proton-tray` is working reliably and set to autostart:
-```bash
-rpm -qa | grep -i proton
-sudo dnf remove proton-vpn-gtk-app
-```
-
-## Uninstall / Cleanup
-To remove the generated shortcuts and launcher without deleting the repo:
-```bash
-rm -f ~/.local/bin/proton-tray \
-      ~/.local/share/applications/proton-tray.desktop \
-      ~/.config/autostart/proton-tray.desktop \
-      ~/Desktop/proton-tray.desktop \
-      ~/Desktop/edit-proton_tray.py
-```
-
-## Troubleshooting
-- **Blank tray icon on KDE Plasma 6 Wayland:** Test launching `proton-tray` from Konsole to check for Qt platform/D-Bus warnings. If needed, switch from `pip`'s `PyQt6` wheel to Fedora's system `python3-pyqt6`, or update `make_status_icon()` to load `.png` files from disk.
-- **Desktop shortcut won't launch on double-click:** On KDE Plasma, mark `~/Desktop/proton-tray.desktop` as executable/trusted via its Properties dialog or first launch.
-- **Connection errors / stale auth:** Run `protonvpn info` and sign in again if migrating to a new machine (keyring tokens are per-machine and not copied with the repo).
