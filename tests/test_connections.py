@@ -11,7 +11,14 @@ from proton_tray.connections_store import (
     load_connections,
     save_connections,
 )
-from proton_tray.controllers import ProtonConfigController, profile_to_cli_args
+from proton_tray.controllers import (
+    FASTEST_CITY_OPTION,
+    GLOBAL_FASTEST_COUNTRY,
+    ProtonConfigController,
+    build_location_catalog,
+    build_location_profile,
+    profile_to_cli_args,
+)
 from proton_tray.dialogs import SettingsDialog, parse_profile_target_args
 from proton_tray.tray import ProtonTrayApp
 
@@ -200,14 +207,26 @@ def test_settings_dialog_profile_crud_and_teardown(
     controller = ProtonConfigController(proton_bin="true")
     dialog = SettingsDialog(controller=controller)
     try:
+        assert dialog.profiles_list.minimumHeight() >= 140
         assert dialog.profiles_list.count() == 2
+        first_item = dialog.profiles_list.item(0)
+        assert first_item is not None
+        assert first_item.text() == "Sydney (AU) — connect --city Sydney"
+        assert "Sydney (AU)" in first_item.toolTip()
+        assert "connect --city Sydney" in first_item.toolTip()
 
-        # Selecting an item populates the inputs
+        # Selecting an item populates the inputs and enables Connect Selected
         dialog.profiles_list.setCurrentRow(0)
         assert dialog.profile_name_input.text() == "Sydney (AU)"
         assert dialog.profile_target_input.text() == "connect --city Sydney"
+        assert dialog.connect_selected_btn.isEnabled()
 
-        # Add a new profile via UI buttons
+        requested: list[list[str]] = []
+        dialog.connect_requested.connect(requested.append)
+        dialog.connect_selected_btn.click()
+        assert requested == [["connect", "--city", "Sydney"]]
+
+        # Add a new profile via manual custom inputs
         dialog.profile_name_input.setText("Tokyo (JP)")
         dialog.profile_target_input.setText("--city Tokyo")
         dialog.add_profile_btn.click()
@@ -229,6 +248,116 @@ def test_settings_dialog_profile_crud_and_teardown(
     finally:
         dialog.close()
         assert dialog._icon_loaded is False
+
+
+def test_location_catalog_and_profile_builders() -> None:
+    catalog = build_location_catalog(
+        {
+            "connections": [
+                {"label": "Hobart (AU)", "args": ["connect", "--city", "Hobart"]},
+                {"label": "Iceland (IS)", "args": ["connect", "--country", "IS"]},
+                {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+            ]
+        }
+    )
+
+    assert GLOBAL_FASTEST_COUNTRY in catalog
+    assert "Sydney" in catalog["Australia"]["cities"]
+    assert "Hobart" in catalog["Australia"]["cities"]
+    # Duplicate Sydney should not appear twice
+    assert catalog["Australia"]["cities"].count("Sydney") == 1
+    assert "Los Angeles" in catalog["United States"]["cities"]
+    assert "New York" in catalog["United States"]["cities"]
+    assert "London" in catalog["United Kingdom"]["cities"]
+    assert catalog["Iceland"]["code"] == "IS"
+
+    assert build_location_profile(GLOBAL_FASTEST_COUNTRY, FASTEST_CITY_OPTION) == {
+        "label": "Fastest",
+        "args": ["connect"],
+    }
+    assert build_location_profile("United Kingdom", FASTEST_CITY_OPTION, country_code="UK") == {
+        "label": "United Kingdom (UK)",
+        "args": ["connect", "--country", "UK"],
+    }
+    assert build_location_profile("Australia", "Sydney", country_code="AU") == {
+        "label": "Sydney (AU)",
+        "args": ["connect", "--city", "Sydney"],
+    }
+    assert build_location_profile("CustomLand", "CustomCity") == {
+        "label": "CustomCity",
+        "args": ["connect", "--city", "CustomCity"],
+    }
+
+
+def test_settings_dialog_country_city_browser_adds_connections_and_updates_tray(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    save_connections(
+        {
+            "connections": [
+                {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+            ]
+        }
+    )
+
+    tray_app = ProtonTrayApp(app=qapp, proton_bin="true", poll_interval_ms=60_000)
+    dialog = SettingsDialog(controller=tray_app.config_controller)
+    try:
+        # Global fastest disables city selector
+        dialog.country_combo.setCurrentText(GLOBAL_FASTEST_COUNTRY)
+        assert not dialog.city_combo.isEnabled()
+        assert dialog.city_combo.currentText() == FASTEST_CITY_OPTION
+        dialog.add_location_btn.click()
+
+        # Selecting a country updates dependent city selector
+        dialog.country_combo.setCurrentText("Australia")
+        assert dialog.city_combo.isEnabled()
+        au_cities = [dialog.city_combo.itemText(i) for i in range(dialog.city_combo.count())]
+        assert au_cities[0] == FASTEST_CITY_OPTION
+        assert "Sydney" in au_cities
+        assert "Melbourne" in au_cities
+
+        # Add a specific city connection
+        dialog.city_combo.setCurrentText("Melbourne")
+        dialog.add_location_btn.click()
+
+        # Add a country-level "Fastest / Any" connection
+        dialog.country_combo.setCurrentText("Switzerland")
+        assert dialog.city_combo.currentText() == FASTEST_CITY_OPTION
+        dialog.add_location_btn.click()
+
+        # Verify persisted connections, Settings list, and live tray Connect submenu
+        saved = load_connections()["connections"]
+        assert saved == [
+            {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+            {"label": "Fastest", "args": ["connect"]},
+            {"label": "Melbourne (AU)", "args": ["connect", "--city", "Melbourne"]},
+            {"label": "Switzerland (CH)", "args": ["connect", "--country", "CH"]},
+        ]
+
+        list_texts = [
+            dialog.profiles_list.item(i).text() for i in range(dialog.profiles_list.count())
+        ]
+        assert list_texts == [
+            "Sydney (AU) — connect --city Sydney",
+            "Fastest — connect",
+            "Melbourne (AU) — connect --city Melbourne",
+            "Switzerland (CH) — connect --country CH",
+        ]
+
+        tray_labels = [a.text() for a in tray_app._connect_menu.actions()]
+        assert tray_labels == [
+            "Sydney (AU)",
+            "Fastest",
+            "Melbourne (AU)",
+            "Switzerland (CH)",
+        ]
+    finally:
+        dialog.close()
+        tray_app.close()
 
 
 def test_tray_connect_submenu_rebuilds_and_close_is_idempotent(

@@ -183,6 +183,7 @@ class ProtonTrayApp:
                 controller=self.config_controller,
                 instance_guard=self.instance_guard,
             )
+            self.settings_dialog.connect_requested.connect(self._run_vpn_command)
         self.settings_dialog.present()
 
     def refresh_status(self) -> None:
