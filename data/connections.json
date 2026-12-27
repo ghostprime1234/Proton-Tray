@@ -1,0 +1,42 @@
+{
+  "connections": [
+    {
+      "label": "Sydney (AU)",
+      "args": [
+        "connect",
+        "--city",
+        "Sydney"
+      ]
+    },
+    {
+      "label": "Los Angeles (US)",
+      "args": [
+        "connect",
+        "--city",
+        "Los Angeles"
+      ]
+    },
+    {
+      "label": "New York (US)",
+      "args": [
+        "connect",
+        "--city",
+        "New York"
+      ]
+    },
+    {
+      "label": "Fastest",
+      "args": [
+        "connect"
+      ]
+    },
+    {
+      "label": "United Kingdom (UK)",
+      "args": [
+        "connect",
+        "--country",
+        "UK"
+      ]
+    }
+  ]
+}
