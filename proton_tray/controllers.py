@@ -1,110 +1,88 @@
 from __future__ import annotations
 
-from collections import deque
+import json
+import logging
+from pathlib import Path
+from typing import Any
 
-from PyQt6.QtCore import QObject, QProcess, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal
 
-from proton_tray.config_cli import parse_protonvpn_config
+from proton_tray.connections_store import (
+    connections_config_path,
+    load_connections,
+    save_connections,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class ProtonConfigController(QObject):
-    """Runs `protonvpn config list/set` commands serially via QProcess."""
+    """Manages ProtonVPN CLI settings, connection state, and XDG profile storage."""
 
-    config_loaded = pyqtSignal(dict)
-    status_changed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
-    busy_changed = pyqtSignal(bool)
-    connected_changed = pyqtSignal(bool)
+    connections_changed = pyqtSignal(dict)
 
-    def __init__(self, proton_bin: str = "protonvpn", parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        proton_bin: str = "protonvpn",
+        connections_path: Path | None = None,
+        seed_path: Path | None = None,
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self.proton_bin = proton_bin
-        self._queue: deque[tuple[str, list[str]]] = deque()
-        self._proc: QProcess | None = None
-        self._active_kind: str = ""
-        self._active_args: list[str] = []
-        self._is_connected: bool = False
+        self.connections_path = connections_path or connections_config_path()
+        self.seed_path = seed_path
+        self._connected = False
+        self._connections: dict[str, Any] = {"profiles": []}
+        self.reload_connections()
 
-    def is_busy(self) -> bool:
-        return self._proc is not None
-
+    @property
     def is_connected(self) -> bool:
-        return self._is_connected
+        return self._connected
 
     def set_connected(self, connected: bool) -> None:
-        connected = bool(connected)
-        if connected == self._is_connected:
-            return
-        self._is_connected = connected
-        self.connected_changed.emit(connected)
+        self._connected = connected
 
-    def refresh(self) -> None:
-        """Queue a `protonvpn config list` read."""
-        self._enqueue("list", ["config", "list"])
+    def connections_data(self) -> dict[str, Any]:
+        return self._connections
 
-    def apply_commands(self, commands: list[list[str]]) -> None:
-        """Queue one or more `config set ...` arg lists, then refresh."""
-        if not commands:
-            return
-        for args in commands:
-            self._enqueue("set", args)
-        self._enqueue("list", ["config", "list"])
-
-    def _enqueue(self, kind: str, args: list[str]) -> None:
-        self._queue.append((kind, args))
-        if self._proc is None:
-            self._run_next()
-
-    def _run_next(self) -> None:
-        if not self._queue:
-            self.busy_changed.emit(False)
-            self.status_changed.emit("Settings synced.")
-            return
-
-        self._active_kind, self._active_args = self._queue.popleft()
-        self.busy_changed.emit(True)
-
-        if self._active_kind == "list":
-            self.status_changed.emit("Reading Proton VPN settings...")
-        else:
-            self.status_changed.emit(f"Running: protonvpn {' '.join(self._active_args)}")
-
-        proc = QProcess(self)
-        self._proc = proc
-        proc.finished.connect(self._on_finished)
-        proc.errorOccurred.connect(self._on_process_error)
-        proc.start(self.proton_bin, self._active_args)
-
-    def _on_process_error(self, _error: QProcess.ProcessError) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        detail = proc.errorString() or "Failed to launch protonvpn CLI."
-        self.error_occurred.emit(detail)
-        self._cleanup_and_continue()
-
-    def _on_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-
-        stdout = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
-        stderr = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace").strip()
-
-        if exit_code != 0:
-            msg = stderr or stdout or f"`protonvpn {' '.join(self._active_args)}` exited with code {exit_code}."
+    def reload_connections(self) -> dict[str, Any]:
+        try:
+            data = load_connections(seed_path=self.seed_path)
+        except (OSError, json.JSONDecodeError) as exc:
+            msg = f"Failed to load {self.connections_path}: {exc}"
+            logger.warning(msg)
             self.error_occurred.emit(msg)
-        elif self._active_kind == "list":
-            parsed = parse_protonvpn_config(stdout)
-            if parsed:
-                self.config_loaded.emit(parsed)
-            else:
-                self.error_occurred.emit("Could not parse `protonvpn config list` output.")
+            return self._connections
 
-        self._cleanup_and_continue()
+        if not isinstance(data, dict):
+            data = {"profiles": []}
+        data.setdefault("profiles", [])
+        self._connections = data
+        self.connections_changed.emit(self._connections)
+        return self._connections
 
-    def _cleanup_and_continue(self) -> None:
-        if self._proc is not None:
-            self._proc.deleteLater()
-            self._proc = None
-        self._run_next()
+    def save_connections_data(self, data: dict[str, Any]) -> bool:
+        normalized = dict(data)
+        normalized.setdefault("profiles", [])
+        try:
+            save_connections(normalized)
+        except (OSError, TypeError, ValueError) as exc:
+            msg = f"Failed to save {self.connections_path}: {exc}"
+            logger.warning(msg)
+            self.error_occurred.emit(msg)
+            return False
+
+        self._connections = normalized
+        self.connections_changed.emit(self._connections)
+        return True
+
+    def upsert_profile(self, profile: dict[str, Any]) -> bool:
+        profiles = [
+            p for p in self._connections.get("profiles", [])
+            if p.get("name") != profile.get("name")
+        ]
+        profiles.append(profile)
+        next_data = {**self._connections, "profiles": profiles}
+        return self.save_connections_data(next_data)
