@@ -19,4 +19,4 @@ where = ["."]
 include = ["proton_tray*"]
 
 [tool.setuptools.package-data]
-proton_tray = ["assets/*.png", "assets/*.svg"]
+proton_tray = ["assets/*.png", "assets/*.svg", "data/*.json"]

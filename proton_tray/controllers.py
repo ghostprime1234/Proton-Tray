@@ -10,7 +10,11 @@ from PyQt6.QtCore import QObject, QProcess, pyqtSignal
 from proton_tray.config_cli import DEFAULT_CLI_CONFIG, parse_protonvpn_config
 from proton_tray.connections_store import (
     connections_config_path,
+    entry_label,
+    extract_entries,
     load_connections,
+    normalize_connections_data,
+    normalize_entry,
     save_connections,
 )
 
@@ -36,14 +40,18 @@ class ProtonConfigController(QObject):
     ) -> None:
         super().__init__(parent)
         self.proton_bin = proton_bin
-        self.connections_path = connections_path or connections_config_path()
+        self._explicit_connections_path = connections_path
         self.seed_path = seed_path
         self._connected = False
         self._busy = False
         self._proc: QProcess | None = None
         self._pending_commands: list[list[str]] = []
-        self._connections: dict[str, Any] = {"profiles": []}
+        self._connections: dict[str, Any] = {"connections": []}
         self.reload_connections()
+
+    @property
+    def connections_path(self) -> Path:
+        return self._explicit_connections_path or connections_config_path()
 
     def is_connected(self) -> bool:
         return self._connected
@@ -66,17 +74,17 @@ class ProtonConfigController(QObject):
 
     def reload_connections(self) -> dict[str, Any]:
         try:
-            data = load_connections(seed_path=self.seed_path)
+            data = load_connections(
+                seed_path=self.seed_path,
+                path=self._explicit_connections_path,
+            )
         except (OSError, json.JSONDecodeError) as exc:
             msg = f"Failed to load {self.connections_path}: {exc}"
             logger.warning(msg)
             self.error_occurred.emit(msg)
             return self._connections
 
-        if not isinstance(data, dict):
-            data = {"profiles": []}
-        data.setdefault("profiles", [])
-        self._connections = data
+        self._connections = normalize_connections_data(data)
         self.connections_changed.emit(self._connections)
         return self._connections
 
@@ -91,7 +99,7 @@ class ProtonConfigController(QObject):
         self._proc = proc
         proc.finished.connect(self._on_show_finished)
         proc.errorOccurred.connect(self._on_proc_error)
-        proc.start(self.proton_bin, ["config", "show"])
+        proc.start(self.proton_bin, ["config", "list"])
 
     def apply_commands(self, commands: list[list[str]]) -> None:
         if self._proc is not None or not commands:
@@ -144,7 +152,7 @@ class ProtonConfigController(QObject):
         self._set_busy(False)
 
         if exit_code != 0:
-            msg = err or f"protonvpn config show exited with code {exit_code}."
+            msg = err or f"protonvpn config list exited with code {exit_code}."
             self.error_occurred.emit(msg)
             self.config_loaded.emit(dict(DEFAULT_CLI_CONFIG))
             return
@@ -165,10 +173,9 @@ class ProtonConfigController(QObject):
         self.error_occurred.emit(detail)
 
     def save_connections_data(self, data: dict[str, Any]) -> bool:
-        normalized = dict(data)
-        normalized.setdefault("profiles", [])
+        normalized = normalize_connections_data(data)
         try:
-            save_connections(normalized)
+            save_connections(normalized, path=self._explicit_connections_path)
         except (OSError, TypeError, ValueError) as exc:
             msg = f"Failed to save {self.connections_path}: {exc}"
             logger.warning(msg)
@@ -180,10 +187,70 @@ class ProtonConfigController(QObject):
         return True
 
     def upsert_profile(self, profile: dict[str, Any]) -> bool:
-        profiles = [
-            p for p in self._connections.get("profiles", [])
-            if p.get("name") != profile.get("name")
-        ]
-        profiles.append(profile)
-        next_data = {**self._connections, "profiles": profiles}
+        if not isinstance(profile, dict):
+            return False
+        normalized_profile = normalize_entry(profile)
+        target_label = entry_label(normalized_profile)
+        if not target_label:
+            return False
+
+        updated: list[dict[str, Any]] = []
+        replaced = False
+        for existing in extract_entries(self._connections):
+            if entry_label(existing) == target_label:
+                if not replaced:
+                    updated.append(normalized_profile)
+                    replaced = True
+            else:
+                updated.append(existing)
+        if not replaced:
+            updated.append(normalized_profile)
+
+        next_data = {
+            k: v
+            for k, v in self._connections.items()
+            if k not in ("connections", "profiles")
+        }
+        next_data["connections"] = updated
         return self.save_connections_data(next_data)
+
+    def remove_profile(self, name: str) -> bool:
+        target = str(name or "").strip()
+        if not target:
+            return False
+
+        existing = extract_entries(self._connections)
+        filtered = [p for p in existing if entry_label(p) != target]
+        if len(filtered) == len(existing):
+            return False
+
+        next_data = {
+            k: v
+            for k, v in self._connections.items()
+            if k not in ("connections", "profiles")
+        }
+        next_data["connections"] = filtered
+        return self.save_connections_data(next_data)
+
+
+def profile_to_cli_args(profile: dict[str, Any]) -> list[str]:
+    """Convert a saved profile entry into `protonvpn` CLI arguments."""
+    raw_args = profile.get("args")
+    if isinstance(raw_args, list):
+        cleaned = [str(a).strip() for a in raw_args if str(a).strip()]
+        if cleaned:
+            return cleaned
+
+    city = str(profile.get("city") or "").strip()
+    if city:
+        return ["connect", "--city", city]
+
+    country = str(profile.get("country") or "").strip()
+    if country:
+        return ["connect", "--country", country]
+
+    server = str(profile.get("server") or "").strip()
+    if server:
+        return ["connect", server]
+
+    return ["connect"]

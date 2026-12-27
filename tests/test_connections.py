@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from PyQt6.QtWidgets import QApplication
+import pytest
+
+from proton_tray.connections_store import (
+    connections_config_path,
+    load_connections,
+    save_connections,
+)
+from proton_tray.controllers import ProtonConfigController, profile_to_cli_args
+from proton_tray.dialogs import SettingsDialog, parse_profile_target_args
+from proton_tray.tray import ProtonTrayApp
+
+
+def test_load_and_save_connections_primary_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_path = connections_config_path()
+    assert cfg_path == tmp_path / "proton-tray" / "connections.json"
+
+    payload = {
+        "connections": [
+            {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+            {"label": "Fastest", "args": ["connect"]},
+        ]
+    }
+    saved = save_connections(payload)
+    assert saved == cfg_path
+    assert cfg_path.is_file()
+
+    loaded = load_connections()
+    assert loaded == payload
+    assert "profiles" not in loaded
+
+
+def test_load_connections_normalizes_legacy_profiles_and_deduplicates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_path = connections_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "connections": [
+                    {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+                ],
+                "profiles": [
+                    {"name": "Sydney (AU)", "city": "OldSydney"},
+                    {"name": "Tokyo", "city": "Tokyo"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_connections()
+    assert "profiles" not in loaded
+    assert loaded["connections"] == [
+        {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+        {"label": "Tokyo", "city": "Tokyo"},
+    ]
+
+
+def test_load_connections_bundled_seed_and_broken_symlink_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_path = connections_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.symlink_to(tmp_path / "missing-target.json")
+
+    # Broken symlink should fall back to bundled seed connections.json
+    loaded = load_connections()
+    labels = [entry["label"] for entry in loaded["connections"]]
+    assert "Sydney (AU)" in labels
+    assert "Fastest" in labels
+    assert len(labels) >= 5
+
+    # Saving should atomically replace the broken symlink with a regular file
+    save_connections({"connections": [{"label": "Zurich", "args": ["connect", "--city", "Zurich"]}]})
+    assert cfg_path.is_file() and not cfg_path.is_symlink()
+    assert load_connections() == {
+        "connections": [{"label": "Zurich", "args": ["connect", "--city", "Zurich"]}]
+    }
+
+
+def test_controller_upsert_and_remove_profile_across_label_and_name(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_path = connections_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "profiles": [
+                    {"name": "Sydney", "city": "Sydney"},
+                    {"name": "UK", "country": "UK"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    emitted: list[dict] = []
+    controller = ProtonConfigController(proton_bin="true")
+    controller.connections_changed.connect(emitted.append)
+
+    assert controller.connections_data() == {
+        "connections": [
+            {"label": "Sydney", "city": "Sydney"},
+            {"label": "UK", "country": "UK"},
+        ]
+    }
+
+    # Updating legacy "Sydney" entry using "label" deduplicates in place
+    assert controller.upsert_profile({"label": "Sydney", "args": ["connect", "--city", "Sydney"]})
+    # Adding a new entry via legacy "name" normalizes to "label"
+    assert controller.upsert_profile({"name": "New York", "args": ["connect", "--city", "New York"]})
+    # Reject empty label
+    assert controller.upsert_profile({"label": "   ", "args": ["connect"]}) is False
+
+    on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "profiles" not in on_disk
+    assert on_disk["connections"] == [
+        {"label": "Sydney", "args": ["connect", "--city", "Sydney"]},
+        {"label": "UK", "country": "UK"},
+        {"label": "New York", "args": ["connect", "--city", "New York"]},
+    ]
+
+    # Remove existing entry and ignore missing/empty names
+    assert controller.remove_profile("UK") is True
+    assert controller.remove_profile("Nonexistent") is False
+    assert controller.remove_profile("   ") is False
+
+    on_disk_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert [e["label"] for e in on_disk_after["connections"]] == ["Sydney", "New York"]
+    assert len(emitted) == 3
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [
+        ({"label": "LA", "args": ["connect", "--city", "Los Angeles"]}, ["connect", "--city", "Los Angeles"]),
+        ({"label": "LA", "args": ["connect", "--p2p"], "city": "Ignored"}, ["connect", "--p2p"]),
+        ({"label": "Sydney", "city": "Sydney"}, ["connect", "--city", "Sydney"]),
+        ({"name": "UK", "country": "UK"}, ["connect", "--country", "UK"]),
+        ({"label": "Specific", "server": "AU#258"}, ["connect", "AU#258"]),
+        ({"label": "Fastest"}, ["connect"]),
+        ({"label": "EmptyArgs", "args": [], "city": None, "country": "CH"}, ["connect", "--country", "CH"]),
+    ],
+)
+def test_profile_to_cli_args(profile: dict, expected: list[str]) -> None:
+    assert profile_to_cli_args(profile) == expected
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("", ["connect"]),
+        ("connect", ["connect"]),
+        ("connect --city 'Los Angeles'", ["connect", "--city", "Los Angeles"]),
+        ("--city Sydney", ["connect", "--city", "Sydney"]),
+        ("--country UK --p2p", ["connect", "--country", "UK", "--p2p"]),
+        ("AU#258", ["connect", "AU#258"]),
+        ("uk", ["connect", "--country", "UK"]),
+        ("Los Angeles", ["connect", "--city", "Los Angeles"]),
+    ],
+)
+def test_parse_profile_target_args(target: str, expected: list[str]) -> None:
+    assert parse_profile_target_args(target) == expected
+
+
+def test_settings_dialog_profile_crud_and_teardown(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    save_connections(
+        {
+            "connections": [
+                {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+                {"label": "Fastest", "args": ["connect"]},
+            ]
+        }
+    )
+
+    controller = ProtonConfigController(proton_bin="true")
+    dialog = SettingsDialog(controller=controller)
+    try:
+        assert dialog.profiles_list.count() == 2
+
+        # Selecting an item populates the inputs
+        dialog.profiles_list.setCurrentRow(0)
+        assert dialog.profile_name_input.text() == "Sydney (AU)"
+        assert dialog.profile_target_input.text() == "connect --city Sydney"
+
+        # Add a new profile via UI buttons
+        dialog.profile_name_input.setText("Tokyo (JP)")
+        dialog.profile_target_input.setText("--city Tokyo")
+        dialog.add_profile_btn.click()
+
+        assert dialog.profiles_list.count() == 3
+        saved = load_connections()
+        assert saved["connections"][-1] == {
+            "label": "Tokyo (JP)",
+            "args": ["connect", "--city", "Tokyo"],
+        }
+
+        # Remove the selected profile via UI button
+        dialog.remove_profile_btn.click()
+        assert dialog.profiles_list.count() == 2
+        assert [e["label"] for e in load_connections()["connections"]] == [
+            "Sydney (AU)",
+            "Fastest",
+        ]
+    finally:
+        dialog.close()
+        assert dialog._icon_loaded is False
+
+
+def test_tray_connect_submenu_rebuilds_and_close_is_idempotent(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    tray_app = ProtonTrayApp(app=qapp, proton_bin="true", poll_interval_ms=60_000)
+    try:
+        # Seed connections loaded into Connect submenu
+        labels = [action.text() for action in tray_app._connect_menu.actions()]
+        assert "Sydney (AU)" in labels
+        assert "United Kingdom (UK)" in labels
+        assert tray_app._connect_menu.minimumWidth() >= 200
+
+        # Busy toggle affects all profile actions, disconnect, and refresh
+        tray_app.set_busy(True)
+        assert all(not action.isEnabled() for action in tray_app._profile_actions)
+        assert not tray_app.disconnect_action.isEnabled()
+        assert not tray_app.refresh_action.isEnabled()
+
+        tray_app.set_busy(False)
+        assert all(action.isEnabled() for action in tray_app._profile_actions)
+        assert tray_app.refresh_action.isEnabled()
+
+        # Dynamic rebuild from connections_changed with both label and legacy name
+        tray_app.config_controller.connections_changed.emit(
+            {
+                "connections": [
+                    {"label": "Zurich (CH)", "args": ["connect", "--city", "Zurich"]},
+                    {"name": "Legacy Tokyo", "city": "Tokyo"},
+                ]
+            }
+        )
+        assert [a.text() for a in tray_app._connect_menu.actions()] == [
+            "Zurich (CH)",
+            "Legacy Tokyo",
+        ]
+    finally:
+        # Calling close() repeatedly should be safe and non-recursive
+        tray_app.close()
+        tray_app.close()
+        assert tray_app._closing is True

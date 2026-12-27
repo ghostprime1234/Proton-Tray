@@ -8,7 +8,8 @@ from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from proton_tray.config_cli import parse_active_proton_connection
-from proton_tray.controllers import ProtonConfigController
+from proton_tray.connections_store import entry_label, extract_entries
+from proton_tray.controllers import ProtonConfigController, profile_to_cli_args
 from proton_tray.dialogs import SettingsDialog
 from proton_tray.icons import load_tray_icon
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from proton_tray.single_instance import SingleInstanceGuard
 
 APP_NAME = "Proton Tray"
+_CONNECT_MENU_MIN_WIDTH = 200
 
 
 class ProtonTrayApp:
@@ -38,6 +40,7 @@ class ProtonTrayApp:
 
         self._active_connection: str | None = None
         self._busy: bool = False
+        self._closing: bool = False
         self._poll_proc: QProcess | None = None
         self._cmd_proc: QProcess | None = None
 
@@ -53,11 +56,10 @@ class ProtonTrayApp:
         self._menu.addAction(self.status_action)
         self._menu.addSeparator()
 
-        self.connect_sydney_action = QAction("Connect (Sydney)", self._menu)
-        self.connect_sydney_action.triggered.connect(
-            lambda: self._run_vpn_command(["connect", "--city", "Sydney"])
-        )
-        self._menu.addAction(self.connect_sydney_action)
+        self._connect_menu = QMenu("Connect", self._menu)
+        self._connect_menu.setMinimumWidth(_CONNECT_MENU_MIN_WIDTH)
+        self._menu.addMenu(self._connect_menu)
+        self._profile_actions: list[QAction] = []
 
         self.disconnect_action = QAction("Disconnect", self._menu)
         self.disconnect_action.triggered.connect(
@@ -81,6 +83,9 @@ class ProtonTrayApp:
         self.quit_action.triggered.connect(self.close)
         self._menu.addAction(self.quit_action)
 
+        self.config_controller.connections_changed.connect(self._rebuild_connect_menu)
+        self._rebuild_connect_menu(self.config_controller.connections_data())
+
         self.tray.setContextMenu(self._menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
@@ -95,11 +100,69 @@ class ProtonTrayApp:
 
         self.refresh_status()
 
+    def _rebuild_connect_menu(self, data: dict) -> None:
+        if self._connect_menu.isVisible():
+            self._connect_menu.hide()
+
+        self._connect_menu.clear()
+        self._profile_actions.clear()
+
+        entries = extract_entries(data)
+        if not entries:
+            fallback = QAction("Connect (Sydney)", self._connect_menu)
+            fallback.triggered.connect(
+                lambda _checked=False: self._run_vpn_command(["connect", "--city", "Sydney"])
+            )
+            self._connect_menu.addAction(fallback)
+            self._profile_actions.append(fallback)
+        else:
+            for idx, entry in enumerate(entries):
+                label = (
+                    entry_label(entry)
+                    or str(entry.get("city") or "").strip()
+                    or str(entry.get("country") or "").strip()
+                    or str(entry.get("server") or "").strip()
+                    or f"Profile {idx + 1}"
+                )
+                cmd = profile_to_cli_args(entry)
+                action = QAction(label, self._connect_menu)
+                action.triggered.connect(
+                    lambda _checked=False, args=cmd: self._run_vpn_command(args)
+                )
+                self._connect_menu.addAction(action)
+                self._profile_actions.append(action)
+
+        self._connect_menu.setMinimumWidth(0)
+        self._connect_menu.adjustSize()
+        min_width = max(_CONNECT_MENU_MIN_WIDTH, self._connect_menu.sizeHint().width() + 24)
+        self._connect_menu.setMinimumWidth(min_width)
+        self._connect_menu.adjustSize()
+
+        self.set_busy(self._busy)
+
     def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        try:
+            self.app.aboutToQuit.disconnect(self.close)
+        except (TypeError, RuntimeError):
+            pass
+
         self._poll_timer.stop()
+        for attr in ("_poll_proc", "_cmd_proc"):
+            proc = getattr(self, attr)
+            if proc is not None:
+                setattr(self, attr, None)
+                if proc.state() != QProcess.ProcessState.NotRunning:
+                    proc.kill()
+                    proc.waitForFinished(500)
+                proc.deleteLater()
+        if self.settings_dialog is not None:
+            self.settings_dialog.close()
         self.tray.hide()
         self._resource_stack.close()
-        if self.app.thread():
+        if not QApplication.closingDown():
             self.app.quit()
 
     def present_primary_ui(self) -> None:
@@ -136,9 +199,12 @@ class ProtonTrayApp:
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
-        self.connect_sydney_action.setEnabled(not busy)
-        self.disconnect_action.setEnabled(not busy and self._active_connection is not None)
-        self.refresh_action.setEnabled(not busy)
+        for action in self._profile_actions:
+            action.setEnabled(not busy)
+        if hasattr(self, "disconnect_action"):
+            self.disconnect_action.setEnabled(not busy and self._active_connection is not None)
+        if hasattr(self, "refresh_action"):
+            self.refresh_action.setEnabled(not busy)
 
     def _status_summary(self) -> str:
         if self._active_connection:

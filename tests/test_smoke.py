@@ -22,14 +22,6 @@ from proton_tray.single_instance import (
 )
 
 
-@pytest.fixture(scope="module")
-def qapp() -> QCoreApplication:
-    app = QCoreApplication.instance()
-    if app is None:
-        app = QCoreApplication([])
-    return app
-
-
 def test_parse_protonvpn_config_and_defaults() -> None:
     sample = """
     Setting                  Value

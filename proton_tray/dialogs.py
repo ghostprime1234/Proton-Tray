@@ -1,35 +1,59 @@
 from __future__ import annotations
 
-from pathlib import Path
-from typing import TYPE_CHECKING
+from contextlib import ExitStack
+import shlex
+from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from proton_tray.config_cli import DEFAULT_CLI_CONFIG, validate_dns_list
-from proton_tray.controllers import ProtonConfigController
+from proton_tray.connections_store import entry_label, extract_entries
+from proton_tray.controllers import ProtonConfigController, profile_to_cli_args
+from proton_tray.icons import load_tray_icon
 
 if TYPE_CHECKING:
     from proton_tray.single_instance import SingleInstanceGuard
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-ICON_PATH = REPO_ROOT / "assets" / "proton-tray.svg"
+
+def parse_profile_target_args(target: str) -> list[str]:
+    """Parse user input from the Settings target field into `protonvpn` CLI arguments."""
+    raw = target.strip()
+    if not raw:
+        return ["connect"]
+
+    tokens = shlex.split(raw)
+    if not tokens:
+        return ["connect"]
+
+    if tokens[0] == "connect":
+        return tokens
+    if tokens[0].startswith("-"):
+        return ["connect", *tokens]
+    if len(tokens) == 1 and "#" in tokens[0]:
+        return ["connect", tokens[0]]
+    if len(tokens) == 1 and len(tokens[0]) == 2 and tokens[0].isalpha():
+        return ["connect", "--country", tokens[0].upper()]
+    return ["connect", "--city", raw]
 
 
 class SettingsDialog(QDialog):
-    """Dialog for viewing and updating all `protonvpn config` settings."""
+    """Dialog for viewing and updating `protonvpn config` settings and saved connections."""
 
     def __init__(
         self,
@@ -41,11 +65,16 @@ class SettingsDialog(QDialog):
         self.controller = controller
         self.instance_guard = instance_guard
         self._current: dict[str, str] = dict(DEFAULT_CLI_CONFIG)
+        self._resource_stack = ExitStack()
+        self._icon_loaded = False
 
         self.setWindowTitle("ProtonVPN Settings")
-        self.setMinimumWidth(430)
-        if ICON_PATH.exists():
-            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.setMinimumWidth(480)
+        self._load_window_icon()
+
+        stack = self._resource_stack
+        self.finished.connect(self._on_teardown)
+        self.destroyed.connect(stack.close)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -103,6 +132,29 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(form)
 
+        # Saved connections group
+        profiles_group = QGroupBox("Saved Connections (XDG)")
+        profiles_layout = QVBoxLayout(profiles_group)
+
+        self.profiles_list = QListWidget()
+        self.profiles_list.setMaximumHeight(160)
+        profiles_layout.addWidget(self.profiles_list)
+
+        entry_row = QHBoxLayout()
+        self.profile_name_input = QLineEdit()
+        self.profile_name_input.setPlaceholderText("Label (e.g. Sydney)")
+        self.profile_target_input = QLineEdit()
+        self.profile_target_input.setPlaceholderText("City / country or args (e.g. --city Sydney)")
+        self.add_profile_btn = QPushButton("Add / Update")
+        self.remove_profile_btn = QPushButton("Remove")
+        entry_row.addWidget(self.profile_name_input)
+        entry_row.addWidget(self.profile_target_input)
+        entry_row.addWidget(self.add_profile_btn)
+        entry_row.addWidget(self.remove_profile_btn)
+        profiles_layout.addLayout(entry_row)
+
+        layout.addWidget(profiles_group)
+
         note = QLabel("Note: Changes like IPv6 and custom DNS may require reconnecting.")
         note.setStyleSheet("color: gray; font-size: 11px;")
         layout.addWidget(note)
@@ -134,17 +186,40 @@ class SettingsDialog(QDialog):
         self.apply_btn.clicked.connect(self._on_apply)
         self.buttons.rejected.connect(self.reject)
 
+        self.profiles_list.currentItemChanged.connect(self._on_profile_selected)
+        self.profile_name_input.textChanged.connect(self._update_profile_buttons)
+        self.add_profile_btn.clicked.connect(self._on_add_or_update_profile)
+        self.remove_profile_btn.clicked.connect(self._on_remove_profile)
+
         self.controller.config_loaded.connect(self._apply_loaded_config)
         self.controller.status_changed.connect(self.status_label.setText)
         self.controller.error_occurred.connect(self._on_error)
         self.controller.busy_changed.connect(self._set_busy)
         self.controller.connected_changed.connect(self._sync_connection_state)
+        self.controller.connections_changed.connect(self._refresh_profiles_list)
 
         self._apply_loaded_config(self._current)
         self._sync_connection_state(self.controller.is_connected())
+        self._refresh_profiles_list(self.controller.connections_data())
+
+    def _load_window_icon(self) -> None:
+        icon = load_tray_icon(stack=self._resource_stack)
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+        self._icon_loaded = True
+
+    def _on_teardown(self, *_args: Any) -> None:
+        self._resource_stack.close()
+        self._icon_loaded = False
+
+    def closeEvent(self, event) -> None:
+        self._on_teardown()
+        super().closeEvent(event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if not self._icon_loaded:
+            self._load_window_icon()
         self.controller.refresh()
 
     def present(self) -> None:
@@ -152,6 +227,99 @@ class SettingsDialog(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _refresh_profiles_list(self, data: dict[str, Any]) -> None:
+        selected_label = ""
+        current = self.profiles_list.currentItem()
+        if current is not None:
+            current_entry = current.data(Qt.ItemDataRole.UserRole)
+            if isinstance(current_entry, dict):
+                selected_label = entry_label(current_entry)
+
+        self.profiles_list.blockSignals(True)
+        try:
+            self.profiles_list.clear()
+            restore_row = -1
+            for idx, entry in enumerate(extract_entries(data)):
+                label = (
+                    entry_label(entry)
+                    or str(entry.get("city") or "").strip()
+                    or str(entry.get("country") or "").strip()
+                    or str(entry.get("server") or "").strip()
+                    or f"Profile {idx + 1}"
+                )
+                args = profile_to_cli_args(entry)
+                item = QListWidgetItem(f"{label}  —  {shlex.join(args)}")
+                item.setData(Qt.ItemDataRole.UserRole, {"label": label, "args": args})
+                self.profiles_list.addItem(item)
+                if selected_label and label == selected_label:
+                    restore_row = idx
+
+            if restore_row >= 0:
+                self.profiles_list.setCurrentRow(restore_row)
+        finally:
+            self.profiles_list.blockSignals(False)
+
+        self._update_profile_buttons()
+
+    def _on_profile_selected(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None = None,
+    ) -> None:
+        if current is not None:
+            entry = current.data(Qt.ItemDataRole.UserRole)
+            if isinstance(entry, dict):
+                self.profile_name_input.setText(entry_label(entry))
+                args = profile_to_cli_args(entry)
+                self.profile_target_input.setText(shlex.join(args))
+        self._update_profile_buttons()
+
+    def _update_profile_buttons(self) -> None:
+        has_selection = self.profiles_list.currentItem() is not None
+        has_label = bool(self.profile_name_input.text().strip())
+        self.remove_profile_btn.setEnabled(has_selection or has_label)
+
+    def _on_add_or_update_profile(self) -> None:
+        label = self.profile_name_input.text().strip()
+        if not label:
+            self.status_label.setText("Enter a label for the connection profile.")
+            return
+
+        try:
+            args = parse_profile_target_args(self.profile_target_input.text())
+        except ValueError as exc:
+            self.status_label.setText(f"Invalid connection arguments: {exc}")
+            return
+
+        if self.controller.upsert_profile({"label": label, "args": args}):
+            self.status_label.setText(f"Saved connection: {label}")
+            for row in range(self.profiles_list.count()):
+                item = self.profiles_list.item(row)
+                entry = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+                if isinstance(entry, dict) and entry_label(entry) == label:
+                    self.profiles_list.setCurrentRow(row)
+                    break
+
+    def _on_remove_profile(self) -> None:
+        label = ""
+        current = self.profiles_list.currentItem()
+        if current is not None:
+            entry = current.data(Qt.ItemDataRole.UserRole)
+            if isinstance(entry, dict):
+                label = entry_label(entry)
+        if not label:
+            label = self.profile_name_input.text().strip()
+        if not label:
+            self.status_label.setText("Select a connection profile to remove.")
+            return
+
+        if self.controller.remove_profile(label):
+            self.profile_name_input.clear()
+            self.profile_target_input.clear()
+            self.status_label.setText(f"Removed connection: {label}")
+        else:
+            self.status_label.setText(f"Connection not found: {label}")
 
     def _sync_connection_state(self, connected: bool) -> None:
         self.kill_switch_combo.setEnabled(not connected and not self.controller.is_busy())
