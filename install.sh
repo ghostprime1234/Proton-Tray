@@ -41,10 +41,36 @@ fi
 
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$AUTOSTART_DIR" "$CFG_DIR"
 
-# Install application icon into the user hicolor icon theme
+# Install 512x512 application icon into hicolor without modifying the repo asset
 ICON_SRC="$REPO_DIR/proton_tray/assets/$SLUG.png"
 if [[ -f "$ICON_SRC" ]]; then
-  install -Dm644 "$ICON_SRC" "$ICON_DEST"
+  mkdir -p "$(dirname "$ICON_DEST")"
+  if command -v magick >/dev/null 2>&1; then
+    magick "$ICON_SRC" -resize 512x512! "$ICON_DEST"
+  elif command -v convert >/dev/null 2>&1; then
+    convert "$ICON_SRC" -resize 512x512! "$ICON_DEST"
+  elif "$ENV_PYTHON" - "$ICON_SRC" "$ICON_DEST" <<'PY' 2>/dev/null; then
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    from PIL import Image
+    with Image.open(src) as img:
+        img.convert("RGBA").resize((512, 512), Image.Resampling.LANCZOS).save(dst, "PNG")
+except ImportError:
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QImage
+    img = QImage(src)
+    if img.isNull():
+        raise SystemExit(1)
+    scaled = img.scaled(512, 512, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.TransformationMode.SmoothTransformation)
+    if not scaled.save(dst, "PNG"):
+        raise SystemExit(1)
+PY
+    :
+  else
+    install -Dm644 "$ICON_SRC" "$ICON_DEST"
+  fi
+  chmod 0644 "$ICON_DEST"
 fi
 
 # Symlink repo's proton_tray/data/connections.json into ~/.config/<slug>/
