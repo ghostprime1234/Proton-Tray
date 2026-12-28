@@ -83,7 +83,8 @@ def test_load_connections_bundled_seed_and_broken_symlink_recovery(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     cfg_path = connections_config_path()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.symlink_to(tmp_path / "missing-target.json")
+    target_path = tmp_path / "missing-target.json"
+    cfg_path.symlink_to(target_path)
 
     # Broken symlink should fall back to bundled seed connections.json
     loaded = load_connections()
@@ -92,12 +93,55 @@ def test_load_connections_bundled_seed_and_broken_symlink_recovery(
     assert "Fastest" in labels
     assert len(labels) >= 5
 
-    # Saving should atomically replace the broken symlink with a regular file
-    save_connections({"connections": [{"label": "Zurich", "args": ["connect", "--city", "Zurich"]}]})
-    assert cfg_path.is_file() and not cfg_path.is_symlink()
+    # Saving should preserve the symlink and write through to its target
+    saved_path = save_connections(
+        {"connections": [{"label": "Zurich", "args": ["connect", "--city", "Zurich"]}]}
+    )
+    assert cfg_path.is_symlink()
+    assert cfg_path.resolve() == target_path.resolve()
+    assert saved_path == target_path.resolve()
+    assert target_path.is_file()
     assert load_connections() == {
         "connections": [{"label": "Zurich", "args": ["connect", "--city", "Zurich"]}]
     }
+
+
+def test_save_connections_preserves_symlink_and_updates_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xdg_dir = tmp_path / "xdg"
+    repo_target = tmp_path / "repo" / "proton_tray" / "data" / "connections.json"
+    repo_target.parent.mkdir(parents=True, exist_ok=True)
+    repo_target.write_text(
+        json.dumps(
+            {
+                "connections": [
+                    {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    cfg_path = connections_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.symlink_to(repo_target)
+
+    updated = {
+        "connections": [
+            {"label": "Sydney (AU)", "args": ["connect", "--city", "Sydney"]},
+            {"label": "Melbourne (AU)", "args": ["connect", "--city", "Melbourne"]},
+        ]
+    }
+    saved_path = save_connections(updated)
+
+    assert saved_path == repo_target.resolve()
+    assert cfg_path.is_symlink()
+    assert cfg_path.resolve() == repo_target.resolve()
+    assert json.loads(repo_target.read_text(encoding="utf-8")) == updated
+    assert load_connections() == updated
 
 
 def test_controller_upsert_and_remove_profile_across_label_and_name(

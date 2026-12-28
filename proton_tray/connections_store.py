@@ -112,7 +112,8 @@ def load_connections(
 
 
 def save_connections(data: dict[str, Any], path: Path | None = None) -> Path:
-    target = path or connections_config_path()
+    cfg_path = path or connections_config_path()
+    target = cfg_path.resolve() if cfg_path.is_symlink() else cfg_path
     target.parent.mkdir(parents=True, exist_ok=True)
     normalized = normalize_connections_data(data)
 
