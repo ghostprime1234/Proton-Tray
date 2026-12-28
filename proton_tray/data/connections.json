@@ -37,6 +37,14 @@
         "--country",
         "UK"
       ]
+    },
+    {
+      "label": "Melbourne (AU)",
+      "args": [
+        "connect",
+        "--city",
+        "Melbourne"
+      ]
     }
   ]
 }
