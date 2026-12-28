@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 
 from PyQt6.QtWidgets import QApplication
 import pytest
@@ -46,6 +47,7 @@ def test_load_settings_returns_defaults_when_missing(
         last_connected_label=None,
         poll_interval_ms=DEFAULT_POLL_INTERVAL_MS,
         notifications_enabled=True,
+        disconnect_on_quit=False,
     )
 
 
@@ -154,6 +156,7 @@ def test_atomic_save_and_load_roundtrip_and_failure_cleanup(
         last_connected_label="Sydney (AU)",
         poll_interval_ms=15_000,
         notifications_enabled=False,
+        disconnect_on_quit=True,
     )
     saved_path = save_settings(original)
     assert saved_path == cfg_path
@@ -166,6 +169,7 @@ def test_atomic_save_and_load_roundtrip_and_failure_cleanup(
         "last_connected_label": "Sydney (AU)",
         "poll_interval_ms": 15_000,
         "notifications_enabled": False,
+        "disconnect_on_quit": True,
     }
     assert list(cfg_path.parent.glob(".settings-*.tmp")) == []
 
@@ -390,21 +394,24 @@ def test_settings_dialog_updates_tray_preferences_and_live_timer(
         assert dialog.poll_interval_spin.maximum() == MAX_POLL_INTERVAL_MS
         assert dialog.poll_interval_spin.value() == 5000
         assert dialog.notifications_cb.isChecked() is True
+        assert dialog.disconnect_on_quit_cb.isChecked() is False
 
         dialog.poll_interval_spin.setValue(9000)
         dialog.notifications_cb.setChecked(False)
+        dialog.disconnect_on_quit_cb.setChecked(True)
         dialog.apply_btn.click()
 
         assert tray_app.tray_settings == TraySettings(
             last_connected_label="Sydney (AU)",
             poll_interval_ms=9000,
             notifications_enabled=False,
+            disconnect_on_quit=True,
         )
         assert tray_app._poll_timer.interval() == 9000
         assert load_settings() == tray_app.tray_settings
         assert dialog.status_label.text() == "Saved tray preferences."
 
-        # Connecting via Connect Selected in SettingsDialog also persists last_connected_label
+        # Connecting via Connect Selected in SettingsDialog preserves disconnect_on_quit
         tray_app.config_controller.upsert_profile(
             {"label": "Tokyo (JP)", "args": ["connect", "--city", "Tokyo"]}
         )
@@ -415,8 +422,171 @@ def test_settings_dialog_updates_tray_preferences_and_live_timer(
             qapp.processEvents()
 
         assert tray_app.tray_settings.last_connected_label == "Tokyo (JP)"
+        assert tray_app.tray_settings.disconnect_on_quit is True
         assert load_settings().last_connected_label == "Tokyo (JP)"
+        assert load_settings().disconnect_on_quit is True
         assert tray_app.reconnect_last_action.isVisible()
         assert tray_app.reconnect_last_action.text() == "Reconnect Last (Tokyo (JP))"
     finally:
         tray_app.close()
+
+
+def test_disconnect_on_quit_normalization_on_load_and_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_path = settings_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Non-bool JSON values safely default to False
+    for invalid_value in ("true", 1, None, []):
+        cfg_path.write_text(
+            json.dumps({"disconnect_on_quit": invalid_value}),
+            encoding="utf-8",
+        )
+        assert load_settings().disconnect_on_quit is False
+
+    # Valid boolean True persists and reloads cleanly
+    save_settings(TraySettings(last_connected_label="Sydney (AU)", disconnect_on_quit=True))
+    loaded = load_settings()
+    assert loaded.disconnect_on_quit is True
+    assert loaded.last_connected_label == "Sydney (AU)"
+
+
+def test_disconnect_on_quit_runs_once_when_active_and_preserves_last_connected_label(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    save_settings(
+        TraySettings(
+            last_connected_label="Sydney (AU)",
+            poll_interval_ms=60_000,
+            disconnect_on_quit=True,
+        )
+    )
+
+    calls: list[tuple[list[str], float | None]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), timeout))
+        return subprocess.CompletedProcess(cmd, 0, stdout="Disconnected", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    tray_app = ProtonTrayApp(
+        app=qapp,
+        proton_bin="protonvpn",
+        poll_interval_ms=60_000,
+        disconnect_timeout_s=2.5,
+    )
+    tray_app._active_connection = "ProtonVPN AU#258"
+    tray_app.config_controller.set_connected(True)
+
+    # Calling close() multiple times (and emitting aboutToQuit) runs disconnect only once
+    tray_app.close()
+    tray_app.close()
+    tray_app._disconnect_on_quit()
+
+    assert calls == [(["protonvpn", "disconnect"], 2.5)]
+    assert tray_app._active_connection is None
+    assert tray_app.config_controller.is_connected() is False
+    assert tray_app.tray_settings.last_connected_label == "Sydney (AU)"
+    assert load_settings().last_connected_label == "Sydney (AU)"
+
+
+@pytest.mark.parametrize(
+    ("disconnect_on_quit", "active_connection"),
+    [
+        (False, "ProtonVPN AU#258"),
+        (True, None),
+        (False, None),
+    ],
+)
+def test_disconnect_on_quit_noop_when_disabled_or_disconnected(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disconnect_on_quit: bool,
+    active_connection: str | None,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    save_settings(
+        TraySettings(
+            last_connected_label="Sydney (AU)",
+            poll_interval_ms=60_000,
+            disconnect_on_quit=disconnect_on_quit,
+        )
+    )
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    tray_app = ProtonTrayApp(app=qapp, proton_bin="protonvpn", poll_interval_ms=60_000)
+    tray_app._active_connection = active_connection
+    tray_app.config_controller.set_connected(bool(active_connection))
+
+    tray_app.close()
+
+    assert calls == []
+    assert load_settings().last_connected_label == "Sydney (AU)"
+
+
+def test_disconnect_on_quit_handles_timeout_and_teardown_errors_cleanly(
+    qapp: QApplication,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    save_settings(
+        TraySettings(
+            last_connected_label="Melbourne (AU)",
+            poll_interval_ms=60_000,
+            disconnect_on_quit=True,
+        )
+    )
+
+    def _timeout_run(
+        cmd: list[str],
+        *,
+        timeout: float | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 0.1)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+
+    tray_app = ProtonTrayApp(
+        app=qapp,
+        proton_bin="protonvpn",
+        poll_interval_ms=60_000,
+        disconnect_timeout_s=0.1,
+    )
+    tray_app._active_connection = "ProtonVPN AU#301"
+    tray_app.config_controller.set_connected(True)
+    monkeypatch.setattr(
+        tray_app.tray,
+        "hide",
+        lambda: (_ for _ in ()).throw(RuntimeError("wrapped C/C++ object deleted")),
+    )
+
+    # Should not hang or raise on timeout or deleted Qt teardown object
+    tray_app.close()
+    assert tray_app._closing is True
+    assert tray_app._disconnect_on_quit_attempted is True
+    assert load_settings().last_connected_label == "Melbourne (AU)"
+
