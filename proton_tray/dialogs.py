@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from pathlib import Path
 import shlex
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -33,6 +35,13 @@ from proton_tray.controllers import (
     profile_to_cli_args,
 )
 from proton_tray.icons import load_tray_icon
+from proton_tray.settings_store import (
+    MAX_POLL_INTERVAL_MS,
+    MIN_POLL_INTERVAL_MS,
+    TraySettings,
+    load_settings,
+    save_settings,
+)
 
 if TYPE_CHECKING:
     from proton_tray.single_instance import SingleInstanceGuard
@@ -63,16 +72,24 @@ class SettingsDialog(QDialog):
     """Dialog for viewing and updating `protonvpn config` settings and saved connections."""
 
     connect_requested = pyqtSignal(list)
+    connect_profile_requested = pyqtSignal(str, list)
+    tray_settings_changed = pyqtSignal(object)
 
     def __init__(
         self,
         controller: ProtonConfigController,
         instance_guard: SingleInstanceGuard | None = None,
+        tray_settings: TraySettings | None = None,
+        settings_path: Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.controller = controller
         self.instance_guard = instance_guard
+        self._settings_path = settings_path
+        self._tray_settings: TraySettings = (
+            tray_settings if tray_settings is not None else load_settings(path=settings_path)
+        )
         self._current: dict[str, str] = dict(DEFAULT_CLI_CONFIG)
         self._location_catalog: dict[str, dict[str, Any]] = {}
         self._resource_stack = ExitStack()
@@ -141,6 +158,24 @@ class SettingsDialog(QDialog):
         form.addRow("Custom DNS:", dns_container)
 
         layout.addLayout(form)
+
+        # Machine-local tray preferences group
+        tray_prefs_group = QGroupBox("Tray Preferences (Local)")
+        tray_prefs_form = QFormLayout(tray_prefs_group)
+
+        self.poll_interval_spin = QSpinBox()
+        self.poll_interval_spin.setRange(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS)
+        self.poll_interval_spin.setSingleStep(500)
+        self.poll_interval_spin.setSuffix(" ms")
+        self.poll_interval_spin.setToolTip(
+            "How often to poll nmcli for active ProtonVPN tunnel status (1000–60000 ms)."
+        )
+        tray_prefs_form.addRow("Status Poll Interval:", self.poll_interval_spin)
+
+        self.notifications_cb = QCheckBox("Enable desktop tray notifications")
+        tray_prefs_form.addRow("Notifications:", self.notifications_cb)
+
+        layout.addWidget(tray_prefs_group)
 
         # Saved connections group
         profiles_group = QGroupBox("Saved Connections (XDG)")
@@ -244,8 +279,30 @@ class SettingsDialog(QDialog):
         self.controller.connections_changed.connect(self._on_connections_changed)
 
         self._apply_loaded_config(self._current)
+        self._apply_loaded_tray_settings(self._tray_settings)
         self._sync_connection_state(self.controller.is_connected())
         self._on_connections_changed(self.controller.connections_data())
+
+    def set_tray_settings(self, settings: TraySettings) -> None:
+        self._tray_settings = TraySettings(
+            version=1,
+            last_connected_label=settings.last_connected_label,
+            poll_interval_ms=settings.poll_interval_ms,
+            notifications_enabled=settings.notifications_enabled,
+        )
+        self._apply_loaded_tray_settings(self._tray_settings)
+
+    def sync_last_connected_label(self, label: str | None) -> None:
+        self._tray_settings = TraySettings(
+            version=1,
+            last_connected_label=label,
+            poll_interval_ms=self._tray_settings.poll_interval_ms,
+            notifications_enabled=self._tray_settings.notifications_enabled,
+        )
+
+    def _apply_loaded_tray_settings(self, settings: TraySettings) -> None:
+        self.poll_interval_spin.setValue(settings.poll_interval_ms)
+        self.notifications_cb.setChecked(settings.notifications_enabled)
 
     def _load_window_icon(self) -> None:
         icon = load_tray_icon(stack=self._resource_stack)
@@ -424,6 +481,7 @@ class SettingsDialog(QDialog):
         args = profile_to_cli_args(entry)
         self.status_label.setText(f"Connecting: {label}...")
         self.connect_requested.emit(args)
+        self.connect_profile_requested.emit(label, args)
 
     def _on_remove_profile(self) -> None:
         label = ""
@@ -554,8 +612,38 @@ class SettingsDialog(QDialog):
         elif self._current.get("custom-dns") != "off":
             commands.append(["config", "set", "custom-dns", "off"])
 
+        desired_poll_ms = int(self.poll_interval_spin.value())
+        desired_notifications = self.notifications_cb.isChecked()
+        tray_prefs_changed = (
+            self._tray_settings.poll_interval_ms != desired_poll_ms
+            or self._tray_settings.notifications_enabled != desired_notifications
+        )
+
+        tray_prefs_saved = False
+        if tray_prefs_changed:
+            updated_tray_settings = TraySettings(
+                version=1,
+                last_connected_label=self._tray_settings.last_connected_label,
+                poll_interval_ms=desired_poll_ms,
+                notifications_enabled=desired_notifications,
+            )
+            try:
+                save_settings(updated_tray_settings, path=self._settings_path)
+            except OSError as exc:
+                self.status_label.setText(f"Error saving tray preferences: {exc}")
+                return
+            self._tray_settings = updated_tray_settings
+            self.tray_settings_changed.emit(updated_tray_settings)
+            tray_prefs_saved = True
+
         if not commands:
-            if kill_switch_blocked:
+            if tray_prefs_saved and kill_switch_blocked:
+                self.status_label.setText(
+                    "Saved tray preferences; disconnect ProtonVPN first to change Kill Switch."
+                )
+            elif tray_prefs_saved:
+                self.status_label.setText("Saved tray preferences.")
+            elif kill_switch_blocked:
                 self.status_label.setText(
                     "Disconnect ProtonVPN first to change Kill Switch; other settings have no changes."
                 )
@@ -569,3 +657,4 @@ class SettingsDialog(QDialog):
             )
 
         self.controller.apply_commands(commands)
+

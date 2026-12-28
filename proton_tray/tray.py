@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QProcess, QTimer
@@ -12,9 +14,12 @@ from proton_tray.connections_store import entry_label, extract_entries
 from proton_tray.controllers import ProtonConfigController, profile_to_cli_args
 from proton_tray.dialogs import SettingsDialog
 from proton_tray.icons import load_tray_icon
+from proton_tray.settings_store import TraySettings, load_settings, save_settings
 
 if TYPE_CHECKING:
     from proton_tray.single_instance import SingleInstanceGuard
+
+logger = logging.getLogger(__name__)
 
 APP_NAME = "Proton Tray"
 _CONNECT_MENU_MIN_WIDTH = 200
@@ -28,11 +33,22 @@ class ProtonTrayApp:
         app: QApplication,
         instance_guard: SingleInstanceGuard | None = None,
         proton_bin: str = "protonvpn",
-        poll_interval_ms: int = 5000,
+        poll_interval_ms: int | None = None,
+        tray_settings: TraySettings | None = None,
+        settings_path: Path | None = None,
     ) -> None:
         self.app = app
         self.instance_guard = instance_guard
         self.proton_bin = proton_bin
+        self._settings_path = settings_path
+        self.tray_settings = (
+            tray_settings if tray_settings is not None else load_settings(path=settings_path)
+        )
+        effective_poll_interval_ms = (
+            poll_interval_ms
+            if poll_interval_ms is not None
+            else self.tray_settings.poll_interval_ms
+        )
 
         self._resource_stack = ExitStack()
         self.config_controller = ProtonConfigController(proton_bin=proton_bin, parent=self.app)
@@ -43,6 +59,7 @@ class ProtonTrayApp:
         self._closing: bool = False
         self._poll_proc: QProcess | None = None
         self._cmd_proc: QProcess | None = None
+        self._saved_presets: dict[str, list[str]] = {}
 
         self.tray = QSystemTrayIcon(self.app)
         icon = load_tray_icon(stack=self._resource_stack)
@@ -60,6 +77,12 @@ class ProtonTrayApp:
         self._connect_menu.setMinimumWidth(_CONNECT_MENU_MIN_WIDTH)
         self._menu.addMenu(self._connect_menu)
         self._profile_actions: list[QAction] = []
+
+        self.reconnect_last_action = QAction("Reconnect Last", self._menu)
+        self.reconnect_last_action.setVisible(False)
+        self.reconnect_last_action.setEnabled(False)
+        self.reconnect_last_action.triggered.connect(self._on_reconnect_last)
+        self._menu.addAction(self.reconnect_last_action)
 
         self.disconnect_action = QAction("Disconnect", self._menu)
         self.disconnect_action.triggered.connect(
@@ -94,7 +117,7 @@ class ProtonTrayApp:
         self.config_controller.error_occurred.connect(self._on_config_error)
 
         self._poll_timer = QTimer(self.app)
-        self._poll_timer.setInterval(poll_interval_ms)
+        self._poll_timer.setInterval(effective_poll_interval_ms)
         self._poll_timer.timeout.connect(self.refresh_status)
         self._poll_timer.start()
 
@@ -106,6 +129,7 @@ class ProtonTrayApp:
 
         self._connect_menu.clear()
         self._profile_actions.clear()
+        self._saved_presets.clear()
 
         entries = extract_entries(data)
         if not entries:
@@ -125,9 +149,12 @@ class ProtonTrayApp:
                     or f"Profile {idx + 1}"
                 )
                 cmd = profile_to_cli_args(entry)
+                self._saved_presets[label] = list(cmd)
                 action = QAction(label, self._connect_menu)
                 action.triggered.connect(
-                    lambda _checked=False, args=cmd: self._run_vpn_command(args)
+                    lambda _checked=False, args=cmd, preset_label=label: self._run_vpn_command(
+                        args, preset_label=preset_label
+                    )
                 )
                 self._connect_menu.addAction(action)
                 self._profile_actions.append(action)
@@ -138,7 +165,93 @@ class ProtonTrayApp:
         self._connect_menu.setMinimumWidth(min_width)
         self._connect_menu.adjustSize()
 
+        self._update_reconnect_last_action()
         self.set_busy(self._busy)
+
+    def _has_reconnect_last_target(self) -> bool:
+        label = self.tray_settings.last_connected_label
+        return bool(label and label in self._saved_presets)
+
+    def _update_reconnect_last_action(self) -> None:
+        label = self.tray_settings.last_connected_label
+        if label and label in self._saved_presets:
+            self.reconnect_last_action.setText(f"Reconnect Last ({label})")
+            self.reconnect_last_action.setVisible(True)
+            self.reconnect_last_action.setEnabled(not self._busy)
+        else:
+            self.reconnect_last_action.setText("Reconnect Last")
+            self.reconnect_last_action.setVisible(False)
+            self.reconnect_last_action.setEnabled(False)
+
+    def _on_reconnect_last(self) -> None:
+        label = self.tray_settings.last_connected_label
+        if not label:
+            return
+        args = self._saved_presets.get(label)
+        if not args:
+            self._update_reconnect_last_action()
+            return
+        self._run_vpn_command(list(args), preset_label=label)
+
+    def _save_tray_settings(self) -> None:
+        try:
+            save_settings(self.tray_settings, path=self._settings_path)
+        except OSError as exc:
+            logger.warning("Failed to save tray settings: %s", exc)
+
+    def _record_last_connected_label(self, label: str) -> None:
+        cleaned = label.strip()
+        if not cleaned:
+            return
+        self.tray_settings = TraySettings(
+            version=1,
+            last_connected_label=cleaned,
+            poll_interval_ms=self.tray_settings.poll_interval_ms,
+            notifications_enabled=self.tray_settings.notifications_enabled,
+        )
+        self._save_tray_settings()
+        if self.settings_dialog is not None:
+            self.settings_dialog.sync_last_connected_label(cleaned)
+        self._update_reconnect_last_action()
+
+    def apply_tray_settings(self, settings: TraySettings) -> None:
+        self.tray_settings = TraySettings(
+            version=1,
+            last_connected_label=self.tray_settings.last_connected_label,
+            poll_interval_ms=settings.poll_interval_ms,
+            notifications_enabled=settings.notifications_enabled,
+        )
+        self._poll_timer.setInterval(self.tray_settings.poll_interval_ms)
+        self._save_tray_settings()
+        if self.settings_dialog is not None:
+            self.settings_dialog.set_tray_settings(self.tray_settings)
+
+    def _on_dialog_tray_settings_changed(self, settings: TraySettings) -> None:
+        label_mismatch = settings.last_connected_label != self.tray_settings.last_connected_label
+        self.tray_settings = TraySettings(
+            version=1,
+            last_connected_label=self.tray_settings.last_connected_label,
+            poll_interval_ms=settings.poll_interval_ms,
+            notifications_enabled=settings.notifications_enabled,
+        )
+        self._poll_timer.setInterval(self.tray_settings.poll_interval_ms)
+        if label_mismatch:
+            self._save_tray_settings()
+            if self.settings_dialog is not None:
+                self.settings_dialog.sync_last_connected_label(
+                    self.tray_settings.last_connected_label
+                )
+
+    def _notify(
+        self,
+        title: str,
+        message: str,
+        icon: QSystemTrayIcon.MessageIcon = QSystemTrayIcon.MessageIcon.Information,
+        msecs: int = 3000,
+    ) -> None:
+        if not self.tray_settings.notifications_enabled:
+            return
+        self.tray.showMessage(title, message, icon, msecs)
 
     def close(self) -> None:
         if self._closing:
@@ -170,7 +283,7 @@ class ProtonTrayApp:
         if self.settings_dialog is not None and self.settings_dialog.isVisible():
             self.settings_dialog.present()
             return
-        self.tray.showMessage(
+        self._notify(
             APP_NAME,
             self._status_summary(),
             QSystemTrayIcon.MessageIcon.Information,
@@ -182,8 +295,17 @@ class ProtonTrayApp:
             self.settings_dialog = SettingsDialog(
                 controller=self.config_controller,
                 instance_guard=self.instance_guard,
+                tray_settings=self.tray_settings,
+                settings_path=self._settings_path,
             )
-            self.settings_dialog.connect_requested.connect(self._run_vpn_command)
+            self.settings_dialog.connect_profile_requested.connect(
+                lambda label, args: self._run_vpn_command(args, preset_label=label)
+            )
+            self.settings_dialog.tray_settings_changed.connect(
+                self._on_dialog_tray_settings_changed
+            )
+        else:
+            self.settings_dialog.set_tray_settings(self.tray_settings)
         self.settings_dialog.present()
 
     def refresh_status(self) -> None:
@@ -202,6 +324,10 @@ class ProtonTrayApp:
         self._busy = busy
         for action in self._profile_actions:
             action.setEnabled(not busy)
+        if hasattr(self, "reconnect_last_action"):
+            self.reconnect_last_action.setEnabled(
+                not busy and self._has_reconnect_last_target()
+            )
         if hasattr(self, "disconnect_action"):
             self.disconnect_action.setEnabled(not busy and self._active_connection is not None)
         if hasattr(self, "refresh_action"):
@@ -219,9 +345,15 @@ class ProtonTrayApp:
         ):
             self.open_settings()
 
-    def _run_vpn_command(self, args: list[str]) -> None:
+    def _run_vpn_command(
+        self,
+        args: list[str],
+        preset_label: str | None = None,
+    ) -> None:
         if self._cmd_proc is not None:
             return
+        if preset_label and preset_label in self._saved_presets:
+            self._record_last_connected_label(preset_label)
         self.set_busy(True)
         proc = QProcess(self.app)
         self._cmd_proc = proc
@@ -235,7 +367,7 @@ class ProtonTrayApp:
             detail = proc.errorString() or "Failed to run protonvpn command."
             self._cmd_proc = None
             proc.deleteLater()
-            self.tray.showMessage(APP_NAME, detail, QSystemTrayIcon.MessageIcon.Warning, 4000)
+            self._notify(APP_NAME, detail, QSystemTrayIcon.MessageIcon.Warning, 4000)
         self.set_busy(False)
         self.refresh_status()
 
@@ -251,9 +383,9 @@ class ProtonTrayApp:
 
         if exit_code != 0:
             msg = stderr or stdout or f"protonvpn exited with code {exit_code}."
-            self.tray.showMessage(APP_NAME, msg, QSystemTrayIcon.MessageIcon.Warning, 4000)
+            self._notify(APP_NAME, msg, QSystemTrayIcon.MessageIcon.Warning, 4000)
         elif stdout:
-            self.tray.showMessage(
+            self._notify(
                 APP_NAME,
                 stdout.splitlines()[0],
                 QSystemTrayIcon.MessageIcon.Information,
@@ -291,4 +423,5 @@ class ProtonTrayApp:
 
     def _on_config_error(self, message: str) -> None:
         if self.settings_dialog is None or not self.settings_dialog.isVisible():
-            self.tray.showMessage(APP_NAME, message, QSystemTrayIcon.MessageIcon.Warning, 4000)
+            self._notify(APP_NAME, message, QSystemTrayIcon.MessageIcon.Warning, 4000)
+

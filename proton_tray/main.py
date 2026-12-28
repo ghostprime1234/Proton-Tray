@@ -1,18 +1,18 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 import sys
 
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 
+from proton_tray.icons import load_tray_icon
+from proton_tray.settings_store import load_settings
 from proton_tray.single_instance import (
     acquire_single_instance,
     attach_peer_handler,
     release_single_instance,
 )
 from proton_tray.tray import APP_NAME, ProtonTrayApp
-
-from contextlib import ExitStack
-from proton_tray.icons import load_tray_icon
 
 
 def main() -> int:
@@ -35,7 +35,12 @@ def main() -> int:
         if not app_icon.isNull():
             app.setWindowIcon(app_icon)
 
-    tray = ProtonTrayApp(app=app, instance_guard=guard)
+    tray_settings = load_settings()
+    tray = ProtonTrayApp(
+        app=app,
+        instance_guard=guard,
+        tray_settings=tray_settings,
+    )
 
     def _on_peer_command(command: str) -> None:
         if command == "raise":
