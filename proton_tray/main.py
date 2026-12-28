@@ -54,6 +54,7 @@ def main() -> int:
     try:
         return app.exec()
     finally:
+        tray.close()
         release_single_instance(guard)
 
 

@@ -173,6 +173,22 @@ class ProtonConfigController(QObject):
         self._set_busy(False)
         self.error_occurred.emit(detail)
 
+    def shutdown(self) -> None:
+        """Stop any in-flight CLI process safely during application teardown."""
+        self._pending_commands.clear()
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                proc.blockSignals(True)
+                if proc.state() != QProcess.ProcessState.NotRunning:
+                    proc.kill()
+                    proc.waitForFinished(500)
+                proc.deleteLater()
+            except RuntimeError:
+                pass
+        self._set_busy(False)
+
     def save_connections_data(self, data: dict[str, Any]) -> bool:
         normalized = normalize_connections_data(data)
         try:

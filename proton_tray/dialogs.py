@@ -175,6 +175,12 @@ class SettingsDialog(QDialog):
         self.notifications_cb = QCheckBox("Enable desktop tray notifications")
         tray_prefs_form.addRow("Notifications:", self.notifications_cb)
 
+        self.disconnect_on_quit_cb = QCheckBox("Disconnect Proton VPN when quitting")
+        self.disconnect_on_quit_cb.setToolTip(
+            "Run 'protonvpn disconnect' on exit if a VPN connection is active (preserves your last connected preset)."
+        )
+        tray_prefs_form.addRow("On Quit:", self.disconnect_on_quit_cb)
+
         layout.addWidget(tray_prefs_group)
 
         # Saved connections group
@@ -289,6 +295,7 @@ class SettingsDialog(QDialog):
             last_connected_label=settings.last_connected_label,
             poll_interval_ms=settings.poll_interval_ms,
             notifications_enabled=settings.notifications_enabled,
+            disconnect_on_quit=settings.disconnect_on_quit,
         )
         self._apply_loaded_tray_settings(self._tray_settings)
 
@@ -298,11 +305,13 @@ class SettingsDialog(QDialog):
             last_connected_label=label,
             poll_interval_ms=self._tray_settings.poll_interval_ms,
             notifications_enabled=self._tray_settings.notifications_enabled,
+            disconnect_on_quit=self._tray_settings.disconnect_on_quit,
         )
 
     def _apply_loaded_tray_settings(self, settings: TraySettings) -> None:
         self.poll_interval_spin.setValue(settings.poll_interval_ms)
         self.notifications_cb.setChecked(settings.notifications_enabled)
+        self.disconnect_on_quit_cb.setChecked(settings.disconnect_on_quit)
 
     def _load_window_icon(self) -> None:
         icon = load_tray_icon(stack=self._resource_stack)
@@ -614,9 +623,11 @@ class SettingsDialog(QDialog):
 
         desired_poll_ms = int(self.poll_interval_spin.value())
         desired_notifications = self.notifications_cb.isChecked()
+        desired_disconnect_on_quit = self.disconnect_on_quit_cb.isChecked()
         tray_prefs_changed = (
             self._tray_settings.poll_interval_ms != desired_poll_ms
             or self._tray_settings.notifications_enabled != desired_notifications
+            or self._tray_settings.disconnect_on_quit != desired_disconnect_on_quit
         )
 
         tray_prefs_saved = False
@@ -626,6 +637,7 @@ class SettingsDialog(QDialog):
                 last_connected_label=self._tray_settings.last_connected_label,
                 poll_interval_ms=desired_poll_ms,
                 notifications_enabled=desired_notifications,
+                disconnect_on_quit=desired_disconnect_on_quit,
             )
             try:
                 save_settings(updated_tray_settings, path=self._settings_path)

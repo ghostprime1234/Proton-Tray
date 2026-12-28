@@ -36,6 +36,7 @@ class TraySettings:
     last_connected_label: str | None = None
     poll_interval_ms: int = DEFAULT_POLL_INTERVAL_MS
     notifications_enabled: bool = True
+    disconnect_on_quit: bool = False
 
     def __post_init__(self) -> None:
         self.version = 1
@@ -46,6 +47,7 @@ class TraySettings:
             self.last_connected_label = None
         self.poll_interval_ms = clamp_poll_interval(self.poll_interval_ms)
         self.notifications_enabled = bool(self.notifications_enabled)
+        self.disconnect_on_quit = bool(self.disconnect_on_quit)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +55,7 @@ class TraySettings:
             "last_connected_label": self.last_connected_label,
             "poll_interval_ms": self.poll_interval_ms,
             "notifications_enabled": self.notifications_enabled,
+            "disconnect_on_quit": self.disconnect_on_quit,
         }
 
 
@@ -75,11 +78,17 @@ def load_settings(path: Path | None = None) -> TraySettings:
     raw_notif = raw.get("notifications_enabled")
     notifications_enabled = raw_notif if isinstance(raw_notif, bool) else True
 
+    raw_disconnect_on_quit = raw.get("disconnect_on_quit")
+    disconnect_on_quit = (
+        raw_disconnect_on_quit if isinstance(raw_disconnect_on_quit, bool) else False
+    )
+
     return TraySettings(
         version=1,
         last_connected_label=label,
         poll_interval_ms=clamp_poll_interval(raw.get("poll_interval_ms")),
         notifications_enabled=notifications_enabled,
+        disconnect_on_quit=disconnect_on_quit,
     )
 
 
@@ -92,6 +101,7 @@ def save_settings(settings: TraySettings, path: Path | None = None) -> Path:
         last_connected_label=settings.last_connected_label,
         poll_interval_ms=settings.poll_interval_ms,
         notifications_enabled=settings.notifications_enabled,
+        disconnect_on_quit=settings.disconnect_on_quit,
     ).to_dict()
 
     fd, tmp_name = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=cfg_path.parent)
